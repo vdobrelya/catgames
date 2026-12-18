@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Domain-warped fBm</title>
+<style>
+html,body{margin:0;height:100%;background:#111;color:#ddd;font:14px system-ui,sans-serif;overflow:hidden}
+canvas{display:block;width:100vw;height:100vh}
+#ui{position:fixed;left:16px;bottom:16px;background:rgba(0,0,0,.55);padding:12px 14px;border-radius:10px;
+display:grid;grid-template-columns:auto 160px 40px;gap:6px 10px;align-items:center}
+#ui span{text-align:right}
+#ui.hidden{display:none}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="ui">
+  <label for="warp">Warp</label><input type="range" id="warp" min="0" max="8" step="0.1" value="4"><span id="warp-o">4.0</span>
+  <label for="spd">Flow speed</label><input type="range" id="spd" min="0" max="3" step="0.1" value="1"><span id="spd-o">1.0</span>
+  <label for="cyc">Colour cycle</label><input type="range" id="cyc" min="0" max="3" step="0.1" value="1"><span id="cyc-o">1.0</span>
+  <label for="pal">Palette</label>
+  <select id="pal"><option value="0">Ember</option><option value="1">Lagoon</option><option value="2">Dusk</option><option value="3">Oil slick</option></select>
+  <button id="pp">Pause</button>
+</div>
+<script>
+// Render resolution multiplier: drop to 0.5 if it stutters on a big screen.
+const SCALE = 1.0;
+
+const cv = document.getElementById('cv');
+const gl = cv.getContext('webgl');
+if (!gl) { document.body.textContent = 'WebGL is not available in this browser.'; throw new Error('no webgl'); }
+
+const vs = `attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}`;
+const fs = `precision highp float;
+uniform vec2 res;uniform float z;uniform float warp;uniform float shift;
+uniform vec3 pa;uniform vec3 pb;uniform vec3 pc;uniform vec3 pd;
+float h(vec3 p){p=fract(p*0.3183099+.1);p*=17.0;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
+float n(vec3 x){vec3 i=floor(x);vec3 f=fract(x);f=f*f*(3.0-2.0*f);
+return mix(mix(mix(h(i),h(i+vec3(1,0,0)),f.x),mix(h(i+vec3(0,1,0)),h(i+vec3(1,1,0)),f.x),f.y),
+mix(mix(h(i+vec3(0,0,1)),h(i+vec3(1,0,1)),f.x),mix(h(i+vec3(0,1,1)),h(i+vec3(1,1,1)),f.x),f.y),f.z);}
+float fbm(vec3 p){float v=0.,a=.5;for(int i=0;i<5;i++){v+=a*n(p);p=p*2.02+vec3(1.7,9.2,3.1);a*=.5;}return v;}
+void main(){
+  vec2 uv=gl_FragCoord.xy/res.y*2.5;
+  vec2 q=vec2(fbm(vec3(uv,z)),fbm(vec3(uv+vec2(5.2,1.3),z)));
+  vec2 r=vec2(fbm(vec3(uv+warp*q+vec2(1.7,9.2),z*1.3)),fbm(vec3(uv+warp*q+vec2(8.3,2.8),z*1.3)));
+  float f=fbm(vec3(uv+warp*r,z*0.7));
+  float k=f*1.2+length(q)*0.6+shift;
+  vec3 col=pa+pb*cos(6.28318*(pc*k+pd));
+  col*=0.55+0.75*f;
+  gl_FragColor=vec4(clamp(col,0.,1.),1.);
+}`;
+
+function sh(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s));
+  return s;
+}
+const pr = gl.createProgram();
+gl.attachShader(pr, sh(gl.VERTEX_SHADER, vs));
+gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, fs));
+gl.linkProgram(pr); gl.useProgram(pr);
+
+const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(pr, 'p');
+gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+const U = n => gl.getUniformLocation(pr, n);
+const u = {res:U('res'), z:U('z'), warp:U('warp'), shift:U('shift'), pa:U('pa'), pb:U('pb'), pc:U('pc'), pd:U('pd')};
+
+// Cosine palettes: col = a + b*cos(2π(c*t + d))
+const P = [
+  [[.5,.5,.5],[.5,.5,.5],[1,1,1],[0,.1,.2]],     // Ember
+  [[.5,.5,.5],[.5,.5,.5],[1,1,.5],[.8,.9,.3]],   // Lagoon
+  [[.8,.5,.4],[.2,.4,.2],[2,1,1],[0,.25,.25]],   // Dusk
+  [[.5,.5,.5],[.5,.5,.5],[2,1,0],[.5,.2,.25]]    // Oil slick
+];
+
+const el = id => document.getElementById(id);
+const S = {warp:4, spd:1, cyc:1, pal:0, run:true};
+['warp','spd','cyc'].forEach(k => el(k).addEventListener('input', e => {
+  S[k] = parseFloat(e.target.value); el(k+'-o').textContent = S[k].toFixed(1);
+}));
+el('pal').addEventListener('change', e => { S.pal = parseInt(e.target.value, 10); });
+const pp = el('pp');
+const togglePause = () => { S.run = !S.run; pp.textContent = S.run ? 'Pause' : 'Play'; };
+pp.addEventListener('click', togglePause);
+
+// Keys: space = pause, h = hide controls, f = fullscreen
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'SELECT') return;
+  if (e.code === 'Space') { e.preventDefault(); togglePause(); }
+  if (e.key === 'h') el('ui').classList.toggle('hidden');
+  if (e.key === 'f') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+});
+
+function size() {
+  const s = Math.min(devicePixelRatio || 1, 1.5) * SCALE;
+  const w = Math.max(1, Math.round(cv.clientWidth * s)), h = Math.max(1, Math.round(cv.clientHeight * s));
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; gl.viewport(0, 0, w, h); }
+}
+
+let z = 0, shift = 0, last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.1); last = now;
+  if (S.run) { z += dt * 0.12 * S.spd; shift += dt * 0.04 * S.cyc; }
+  size();
+  const p = P[S.pal];
+  gl.uniform2f(u.res, cv.width, cv.height);
+  gl.uniform1f(u.z, z); gl.uniform1f(u.warp, S.warp); gl.uniform1f(u.shift, shift);
+  gl.uniform3fv(u.pa, p[0]); gl.uniform3fv(u.pb, p[1]); gl.uniform3fv(u.pc, p[2]); gl.uniform3fv(u.pd, p[3]);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
