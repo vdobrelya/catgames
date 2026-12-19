@@ -1,0 +1,943 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Branch and melt</title>
+<style>
+html,body{margin:0;height:100%;background:#000;color:#ddd;font:13px system-ui,sans-serif;overflow:hidden}
+canvas{display:block;width:100vw;height:100vh}
+#ui{position:fixed;left:12px;top:12px;width:340px;max-height:calc(100vh - 24px);overflow:auto;
+  background:rgba(0,0,0,.62);border-radius:10px;padding:8px 12px;box-sizing:border-box}
+#ui.hidden{display:none}
+details{margin:2px 0;border-top:1px solid #333}
+summary{cursor:pointer;font-weight:600;padding:5px 0}
+.g{display:grid;grid-template-columns:112px 1fr 40px;gap:4px 8px;align-items:center;margin:2px 0 8px}
+.g label[title]{text-decoration:underline dotted #777;text-underline-offset:3px}
+.g .v{text-align:right;font-variant-numeric:tabular-nums}
+.g select,.g input[type=text],.g textarea{grid-column:2 / 4;width:100%;box-sizing:border-box;background:#1c1c1c;color:#ddd;
+  border:1px solid #444;border-radius:4px;font:12px ui-monospace,Menlo,monospace;padding:2px 4px}
+.g textarea{height:76px;resize:vertical}
+.g input[type=checkbox]{justify-self:start;margin:0}
+.desc{color:#aaa;font-size:12px;line-height:1.4;margin:0 0 6px}
+.btns{display:flex;gap:6px;margin:2px 0 6px}
+button{background:#2a2a2a;color:#ddd;border:1px solid #555;border-radius:5px;padding:4px 10px;cursor:pointer;font:13px system-ui,sans-serif}
+button:hover{background:#3a3a3a}
+#status{color:#9c9;font-size:12px;min-height:2.6em;line-height:1.3;margin-top:6px}
+#status.warn{color:#e96}
+.keys{color:#888;font-size:11px;margin-top:4px}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="ui">
+  <div class="btns"><button id="pp">Pause</button><button id="nt">New tree</button><button id="ci">Clear ink</button></div>
+  <div id="panel"></div>
+  <div id="status"></div>
+  <div class="keys">space pause · n new tree · c clear ink · h hide panel · f fullscreen</div>
+</div>
+<script>
+'use strict';
+// ---------- knobs ----------
+const SCALE = 1.0;        // render resolution multiplier: drop to 0.5 if it stutters on a big screen
+const FIELD_SCALE = 0.5;  // flow-field resolution relative to the render
+const FLOW_K = 0.12;      // flow speed slider -> field units per second
+const VR = 4.0;           // soft cap on raw field velocity, stops fast jets tearing the ink
+const HEAT_T = 1.2;       // seconds for freshly melted ink to lose its white-hot tint
+const GAIN = 2.0;         // ink density -> opacity
+const FIELD_DZ = 0.004;   // recompute the field once noise time has moved this far (about every 2nd frame at default speed)
+const TEST = new URLSearchParams(location.search).has('test');
+
+// ---------- settings ----------
+// Cosine palettes: col = a + b*cos(2π(c*t + d))
+const PALETTES = [
+  [[.5,.5,.5],[.5,.5,.5],[1,1,1],[0,.1,.2]],    // Ember
+  [[.5,.5,.5],[.5,.5,.5],[1,1,.5],[.8,.9,.3]],  // Lagoon
+  [[.8,.5,.4],[.2,.4,.2],[2,1,1],[0,.25,.25]],  // Dusk
+  [[.5,.5,.5],[.5,.5,.5],[2,1,0],[.5,.2,.25]],  // Oil slick
+];
+const METHODS = [['lsys','L-system'],['sc','Space colonisation'],['dla','Diffusion-limited aggregation'],
+                 ['dbm','Dielectric breakdown'],['tend','Flow tendrils']];
+const CYCLE = METHODS.map(m => m[0]);
+
+const GLOBAL = [
+  {sec:'Growth', open:true, items:[
+    {k:'mode', label:'Method', type:'select', opts:[...METHODS, ['cycle','Cycle through all']], v:'cycle', regen:true},
+    {k:'size', label:'Size', min:.3, max:1, step:.05, v:.7, regen:true, tip:'Tree extent as a fraction of screen height'},
+    {k:'grow', label:'Growth time', min:1, max:30, step:.5, v:7},
+    {k:'hold', label:'Hold', min:0, max:10, step:.5, v:1.5, tip:'Seconds the finished tree stays before melting'},
+    {k:'order', label:'Growth order', type:'select', opts:[['natural','As generated'],['dist','Distance from root']], v:'natural', regen:true,
+      tip:'As generated replays the order the algorithm built it in. Distance makes every branch grow outward at the same speed.'},
+    {k:'upright', label:'Upright plants', type:'check', v:true, regen:true, tip:'Root one-sided trees at the bottom edge. Radial ones float anyway.'},
+    {k:'thick', label:'Thickness', min:.2, max:3, step:.1, v:1, regen:true},
+    {k:'leo', label:'Leonardo exp.', min:1.5, max:4, step:.1, v:2.3, regen:true,
+      tip:'Branch radius^e = sum of child radius^e. e = 2 keeps cross-section area (da Vinci). Higher e gives thinner trunks.'},
+    {k:'hspread', label:'Hue spread', min:0, max:1, step:.05, v:.35, regen:true, tip:'Palette distance from root to tips'},
+  ]},
+  {sec:'Rules', rules:true},
+  {sec:'Melt', open:true, items:[
+    {k:'melt', label:'Melt time', min:1, max:30, step:.5, v:6},
+    {k:'morder', label:'Melt order', type:'select', opts:[['tips','Tips first'],['roots','Roots first'],['patch','Patches'],['all','All at once']], v:'tips', regen:true},
+    {k:'flow', label:'Flow speed', min:0, max:3, step:.05, v:1},
+    {k:'fade', label:'Fade time', min:2, max:120, step:1, v:25, tip:'Seconds for melted ink to fade to about a third'},
+    {k:'ink', label:'Ink strength', min:.2, max:3, step:.1, v:1},
+  ]},
+  {sec:'Field', open:false, items:[
+    {k:'warp', label:'Warp', min:0, max:8, step:.1, v:4},
+    {k:'spd', label:'Field speed', min:0, max:3, step:.1, v:1},
+    {k:'cyc', label:'Colour cycle', min:0, max:3, step:.1, v:1},
+    {k:'fink', label:'Field in ink', min:0, max:1, step:.05, v:.5, tip:'How much the ink takes its colour and shading from the field underneath'},
+    {k:'fbg', label:'Field behind', min:0, max:1, step:.05, v:.06, tip:'Brightness of the bare field where there is no ink'},
+    {k:'pal', label:'Palette', type:'select', opts:[['0','Ember'],['1','Lagoon'],['2','Dusk'],['3','Oil slick']], v:'0'},
+  ]},
+];
+
+const MODES = {
+  lsys: {desc:'Rewrite every symbol by its rule, n times. A turtle then reads the string: F draws a step, + and - turn by the angle, [ saves the position, ] returns to it, | turns round. Other letters only drive the rewriting. Several lines for the same symbol: one is picked at random each time.',
+    params:[
+      {k:'preset', label:'Preset', type:'select'},
+      {k:'axiom', label:'Axiom', type:'text', v:'X'},
+      {k:'rules', label:'Rules', type:'area', v:'X=F[+X][-X]FX\nF=FF'},
+      {k:'angle', label:'Angle', min:5, max:120, step:.5, v:25.5},
+      {k:'iter', label:'Iterations', min:1, max:9, step:1, v:7},
+      {k:'ajit', label:'Angle jitter', min:0, max:20, step:.5, v:4, tip:'Random degrees added to each turn'},
+      {k:'ljit', label:'Length jitter', min:0, max:.6, step:.05, v:.15},
+    ]},
+  sc: {desc:'Scatter attractor points in an envelope. Each attractor pulls on its nearest node within the influence radius. Every pulled node grows one step towards the mean direction of its attractors. Attractors within the kill radius of a node are removed.',
+    params:[
+      {k:'shape', label:'Envelope', type:'select', opts:[['crown','Crown (root below)'],['disc','Disc (root at centre)'],['ring','Ring']], v:'crown'},
+      {k:'attr', label:'Attractors', min:100, max:4000, step:50, v:1200},
+      {k:'di', label:'Influence radius', min:3, max:40, step:.5, v:12, tip:'In growth steps'},
+      {k:'dk', label:'Kill radius', min:.5, max:10, step:.25, v:2, tip:'In growth steps'},
+      {k:'sjit', label:'Jitter', min:0, max:.6, step:.02, v:.08},
+    ]},
+  dla: {desc:'Release a random walker far away. It wanders until it touches the cluster, then sticks with probability "stickiness". Repeat. Tips catch walkers before they reach the gaps between branches, so tips keep winning.',
+    params:[
+      {k:'np', label:'Particles', min:300, max:8000, step:100, v:2500},
+      {k:'stick', label:'Stickiness', min:.05, max:1, step:.05, v:1},
+    ]},
+  dbm: {desc:'The cluster is a conductor. Every empty grid cell touching it gets an electric potential from the cluster. One of those cells joins, with probability proportional to potential^η. η = 0 is a blob (Eden growth), η = 1 is like DLA, higher η is spindly lightning.',
+    params:[
+      {k:'nc', label:'Cells', min:300, max:4000, step:100, v:1500},
+      {k:'eta', label:'η', min:0, max:8, step:.1, v:3},
+      {k:'nb', label:'Neighbours', type:'select', opts:[['8','8 (with diagonals)'],['4','4']], v:'8'},
+    ]},
+  tend: {desc:'Tips step forward and turn towards the flow at their position (the same flow that later carries the melt), plus some random wander. Each step a tip may split in two. A tip dies when it runs into another branch.',
+    params:[
+      {k:'tips', label:'Start tips', min:1, max:12, step:1, v:6},
+      {k:'steer', label:'Steer', min:0, max:1, step:.05, v:.5},
+      {k:'split', label:'Split chance', min:0, max:.1, step:.002, v:.045},
+      {k:'sang', label:'Split angle', min:5, max:90, step:1, v:30},
+      {k:'wander', label:'Wander', min:0, max:1, step:.05, v:.25},
+      {k:'maxn', label:'Max nodes', min:300, max:6000, step:100, v:2500},
+    ]},
+};
+
+// [name, axiom, rules, angle, iterations]. The ABOP figures are from The Algorithmic Beauty of Plants, ch. 1.
+const LPRESETS = [
+  ['Stochastic plant (after ABOP 1.27)', 'F', 'F=F[+F]F[-F]F\nF=F[+F]F\nF=F[-F]F', 25.5, 6],
+  ['Weed (ABOP 1.24a)', 'F', 'F=F[+F]F[-F]F', 25.7, 5],
+  ['Bush (ABOP 1.24b)', 'F', 'F=F[+F]F[-F][F]', 20, 5],
+  ['Seaweed (ABOP 1.24c)', 'F', 'F=FF-[-F+F+F]+[+F-F-F]', 22.5, 4],
+  ['Plant (ABOP 1.24d)', 'X', 'X=F[+X]F[-X]+X\nF=FF', 20, 7],
+  ['Plant (ABOP 1.24e)', 'X', 'X=F[+X][-X]FX\nF=FF', 25.7, 7],
+  ['Plant (ABOP 1.24f)', 'X', 'X=F-[[X]+X]+F[+FX]-X\nF=FF', 22.5, 5],
+  ['Snowflake', '[X]+[X]+[X]+[X]+[X]+[X]', 'X=F[+X][-X]FX\nF=FF', 60, 5],
+];
+
+const S = {}, MS = {};
+for (const sec of GLOBAL) for (const it of sec.items || []) S[it.k] = it.v;
+for (const m in MODES) { MS[m] = {}; for (const it of MODES[m].params) if (it.k !== 'preset') MS[m][it.k] = it.v; }
+
+const st = {trees:[], job:null, hueN:0, cycleIdx:0, simT:0, z:0, shift:0, run:true, forceNew:false,
+            lastZ:-1, lastWarp:-1, fieldDirty:true, cur:0, ruleErr:''};
+
+// ---------- random numbers and noise (CPU side matches the GPU field exactly) ----------
+function mulberry32(a) {
+  return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+// Integer hash: bit-identical to ih() in the shader, so the CPU can sample the same field.
+function hv(x, y, z) {
+  let h = Math.imul(x + 4096 | 0, 0x8da6b343 | 0) ^ Math.imul(y + 4096 | 0, 0xd8163841 | 0) ^ Math.imul(z + 4096 | 0, 0xcb1ab31f | 0);
+  h ^= h >>> 16; h = Math.imul(h, 0x7feb352d); h ^= h >>> 15; h = Math.imul(h, 0x846ca68b | 0); h ^= h >>> 16;
+  return (h >>> 8) / 16777216;
+}
+function vnoise(x, y, z) {
+  const ix = Math.floor(x), iy = Math.floor(y), iz = Math.floor(z);
+  let fx = x - ix, fy = y - iy, fz = z - iz;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy); fz = fz * fz * (3 - 2 * fz);
+  const a = hv(ix, iy, iz), b = hv(ix + 1, iy, iz), c = hv(ix, iy + 1, iz), d = hv(ix + 1, iy + 1, iz);
+  const e = hv(ix, iy, iz + 1), g = hv(ix + 1, iy, iz + 1), h = hv(ix, iy + 1, iz + 1), k = hv(ix + 1, iy + 1, iz + 1);
+  const l1 = a + (b - a) * fx, l2 = c + (d - c) * fx, l3 = e + (g - e) * fx, l4 = h + (k - h) * fx;
+  const m1 = l1 + (l2 - l1) * fy, m2 = l3 + (l4 - l3) * fy;
+  return m1 + (m2 - m1) * fz;
+}
+function fbm(x, y, z) {
+  let v = 0, a = .5;
+  for (let o = 0; o < 5; o++) { v += a * vnoise(x, y, z); x = x * 2.02 + 1.7; y = y * 2.02 + 9.2; z = z * 2.02 + 3.1; a *= .5; }
+  return v;
+}
+function warped(u, v, z, w) {
+  const qx = fbm(u, v, z), qy = fbm(u + 5.2, v + 1.3, z);
+  const rx = fbm(u + w * qx + 1.7, v + w * qy + 9.2, z * 1.3), ry = fbm(u + w * qx + 8.3, v + w * qy + 2.8, z * 1.3);
+  return fbm(u + w * rx, v + w * ry, z * .7);
+}
+// Flow at a world point (world: y in [0,1] up the screen). Curl of the warped field: v = (df/dy, -df/dx).
+function flowAt(wx, wy, z, w) {
+  const u = wx * 2.5, v = wy * 2.5, h = 0.005;
+  const f0 = warped(u, v, z, w);
+  return [(warped(u, v + h, z, w) - f0) / h, -(warped(u + h, v, z, w) - f0) / h];
+}
+
+// ---------- growth generators ----------
+// Each is a generator function that yields its progress whenever its time slice runs out,
+// so building the next tree never stalls the animation. Each returns a tree of nodes:
+// {x, y, par (parent index, -1 for a root, always lower than the child's), ord (when it grew)}.
+const BUD = {end: 0};
+const over = () => performance.now() > BUD.end;
+const TAU = Math.PI * 2;
+
+const normSym = s => s.replace(/[−–]/g, '-').replace(/\s+/g, '');
+function parseRules(txt) {
+  const R = {}, lines = txt.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const L = lines[i].trim(); if (!L) continue;
+    const m = L.match(/^(\S)\s*(?:=|->|→)\s*(.*)$/);
+    if (!m) throw new Error(`rule line ${i + 1} should look like X=...`);
+    (R[m[1]] = R[m[1]] || []).push(normSym(m[2]));
+  }
+  return R;
+}
+
+function* genLsys(P, rng) {
+  const R = parseRules(P.rules);
+  let s = normSym(P.axiom) || 'F', note = '';
+  for (let it = 0; it < P.iter; it++) {
+    const out = []; let len = 0, capped = false;
+    for (let i = 0; i < s.length; i++) {
+      const alts = R[s[i]];
+      const r = alts ? (alts.length === 1 ? alts[0] : alts[(rng() * alts.length) | 0]) : s[i];
+      out.push(r); len += r.length;
+      if (len > 600000) { capped = true; break; }
+      if ((i & 4095) === 0 && over()) yield 0.3 * it / P.iter;
+    }
+    if (capped) { note = `stopped after ${it} iterations, string too long`; break; }
+    s = out.join('');
+  }
+  const X = [0], Y = [0], PAR = [-1], ORD = [0], stack = [];
+  let x = 0, y = 0, h = Math.PI / 2, cur = 0, depth = 0;
+  const d = P.angle * Math.PI / 180, aj = P.ajit * Math.PI / 180, lj = P.ljit;
+  const turn = () => d + (rng() * 2 - 1) * aj;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === 'F' || c === 'G' || c === 'f') {
+      const L = 1 + (rng() * 2 - 1) * lj;
+      x += Math.cos(h) * L; y += Math.sin(h) * L;
+      X.push(x); Y.push(y); PAR.push(c === 'f' ? -1 : cur); ORD.push(++depth); cur = X.length - 1;
+      if (X.length > 20000) { note = 'capped at 20000 segments, lower the iterations'; break; }
+    }
+    else if (c === '+') h += turn();
+    else if (c === '-') h -= turn();
+    else if (c === '|') h += Math.PI;
+    else if (c === '[') stack.push([x, y, h, cur, depth]);
+    else if (c === ']') { const t = stack.pop(); if (t) [x, y, h, cur, depth] = t; }
+    if ((i & 4095) === 0 && over()) yield 0.3 + 0.7 * i / s.length;
+  }
+  return {x: X, y: Y, par: PAR, ord: ORD, note};
+}
+
+function* genSC(P, rng) {
+  const A = P.attr | 0, di = Math.max(P.di, 1), dk = P.dk, jit = P.sjit, R = 60;
+  const ax = new Float64Array(A), ay = new Float64Array(A), alive = new Uint8Array(A).fill(1);
+  for (let i = 0; i < A; i++) {
+    const t = rng() * TAU;
+    let r;
+    if (P.shape === 'crown') { r = R * Math.sqrt(rng()); ax[i] = r * Math.cos(t); ay[i] = R * 1.35 + 0.85 * r * Math.sin(t); continue; }
+    r = P.shape === 'ring' ? R * Math.sqrt(0.45 + 0.55 * rng()) : R * Math.sqrt(rng());
+    ax[i] = r * Math.cos(t); ay[i] = r * Math.sin(t);
+  }
+  const MAXN = 15000;
+  const X = new Float64Array(MAXN), Y = new Float64Array(MAXN), PAR = new Int32Array(MAXN), ORD = new Int32Array(MAXN);
+  const sx = new Float64Array(MAXN), sy = new Float64Array(MAXN), cnt = new Int32Array(MAXN);
+  let n = 0;
+  const grid = new Map(), key = (gx, gy) => (gx + 32768) * 65536 + (gy + 32768);
+  const add = (x, y, p, o) => {
+    X[n] = x; Y[n] = y; PAR[n] = p; ORD[n] = o;
+    const k = key(Math.floor(x / di), Math.floor(y / di));
+    let a = grid.get(k); if (!a) grid.set(k, a = []); a.push(n);
+    return n++;
+  };
+  const nearest = (x, y, rad) => {   // rad <= di, so the 3x3 cell block is enough
+    const gx = Math.floor(x / di), gy = Math.floor(y / di);
+    let best = -1, bd = rad * rad;
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+      const a = grid.get(key(gx + i, gy + j)); if (!a) continue;
+      for (const k of a) { const dx = X[k] - x, dy = Y[k] - y, dd = dx * dx + dy * dy; if (dd < bd) { bd = dd; best = k; } }
+    }
+    return best;
+  };
+  add(0, 0, -1, 0);
+  let trunk = 0, branched = false, stall = 0;
+  const touched = [];
+  for (let it = 1; it < 5000 && n < MAXN - 1; it++) {
+    touched.length = 0; let aliveN = 0;
+    for (let a = 0; a < A; a++) {
+      if (!alive[a]) continue;
+      const k = nearest(ax[a], ay[a], di);
+      if (k < 0) { aliveN++; continue; }
+      const dx = ax[a] - X[k], dy = ay[a] - Y[k], d = Math.hypot(dx, dy);
+      if (d < dk) { alive[a] = 0; continue; }
+      aliveN++;
+      if (cnt[k] === 0) touched.push(k);
+      cnt[k]++; sx[k] += dx / d; sy[k] += dy / d;
+    }
+    if (!aliveN) break;
+    if (!touched.length) {
+      if (branched || it > 4 * R) break;   // remaining attractors are out of reach
+      // trunk: grow straight towards the nearest attractor until attractors start pulling
+      let best = 0, bd = Infinity;
+      for (let a = 0; a < A; a++) if (alive[a]) { const d = (ax[a] - X[trunk]) ** 2 + (ay[a] - Y[trunk]) ** 2; if (d < bd) { bd = d; best = a; } }
+      const dx = ax[best] - X[trunk], dy = ay[best] - Y[trunk], d = Math.hypot(dx, dy) || 1;
+      trunk = add(X[trunk] + dx / d, Y[trunk] + dy / d, trunk, it);
+      continue;
+    }
+    branched = true;
+    let added = 0;
+    for (const k of touched) {
+      let dx = sx[k], dy = sy[k];
+      const l = Math.hypot(dx, dy);
+      sx[k] = sy[k] = 0; cnt[k] = 0;
+      if (l < 1e-6) { const t = rng() * TAU; dx = Math.cos(t); dy = Math.sin(t); } else { dx /= l; dy /= l; }
+      if (jit > 0) { dx += (rng() - .5) * 2 * jit; dy += (rng() - .5) * 2 * jit; const l2 = Math.hypot(dx, dy); dx /= l2; dy /= l2; }
+      const nx = X[k] + dx, ny = Y[k] + dy;
+      if (nearest(nx, ny, 0.35) >= 0) continue;   // something already grew there
+      add(nx, ny, k, it); added++;
+      if (n >= MAXN - 1) break;
+    }
+    stall = added ? 0 : stall + 1;
+    if (stall > 4) break;
+    if (over()) yield Math.min(0.99, 1 - aliveN / A);
+  }
+  return {x: X.subarray(0, n), y: Y.subarray(0, n), par: PAR.subarray(0, n), ord: ORD.subarray(0, n)};
+}
+
+function* genDLA(P, rng) {
+  const N = P.np | 0, stick = P.stick;
+  const G = Math.ceil(2.5 * Math.pow(N, 0.6)) + 64, S2 = 2 * G;   // grid half-size, comfortably above the cluster radius
+  const head = new Int32Array(S2 * S2).fill(-1), nxt = new Int32Array(N).fill(-1);
+  const MC = 4, CC = 16, MW = Math.ceil(S2 / MC), CW = Math.ceil(S2 / CC);
+  const med = new Uint8Array(MW * MW), coa = new Uint8Array(CW * CW);   // occupancy at 4 and 16 units
+  const X = new Float64Array(N), Y = new Float64Array(N), PAR = new Int32Array(N), ORD = new Int32Array(N);
+  let n = 0, rmax = 0;
+  const add = (x, y, p) => {
+    X[n] = x; Y[n] = y; PAR[n] = p; ORD[n] = n;
+    const gx = Math.floor(x) + G, gy = Math.floor(y) + G, c = gy * S2 + gx;
+    nxt[n] = head[c]; head[c] = n;
+    med[Math.floor(gy / MC) * MW + Math.floor(gx / MC)] = 1;
+    coa[Math.floor(gy / CC) * CW + Math.floor(gx / CC)] = 1;
+    rmax = Math.max(rmax, Math.hypot(x, y)); n++;
+  };
+  const block = (arr, w, cx, cy) => {
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) if (arr[(cy + j) * w + cx + i]) return true;
+    return false;
+  };
+  add(0, 0, -1);
+  while (n < N && rmax < G - 24) {
+    const Rl = rmax + 5, Rk = Rl * 2.5 + 30;
+    let t = rng() * TAU, px = Rl * Math.cos(t), py = Rl * Math.sin(t);
+    for (;;) {
+      const d = Math.hypot(px, py);
+      if (d > Rl + 2) {
+        if (d > Rk) { t = rng() * TAU; px = Rl * Math.cos(t); py = Rl * Math.sin(t); continue; }
+        const s = d - rmax - 2; t = rng() * TAU; px += s * Math.cos(t); py += s * Math.sin(t); continue;
+      }
+      const gx = Math.floor(px) + G, gy = Math.floor(py) + G;
+      // Big steps while nothing is near: the step never exceeds the guaranteed empty radius.
+      if (!block(coa, CW, Math.floor(gx / CC), Math.floor(gy / CC))) { t = rng() * TAU; px += 15 * Math.cos(t); py += 15 * Math.sin(t); continue; }
+      if (!block(med, MW, Math.floor(gx / MC), Math.floor(gy / MC))) { t = rng() * TAU; px += 3 * Math.cos(t); py += 3 * Math.sin(t); continue; }
+      let best = -1, bd = 1;
+      for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+        let k = head[(gy + j) * S2 + gx + i];
+        while (k >= 0) { const dx = px - X[k], dy = py - Y[k], dd = dx * dx + dy * dy; if (dd < bd) { bd = dd; best = k; } k = nxt[k]; }
+      }
+      if (best >= 0 && rng() < stick) {
+        const dx = px - X[best], dy = py - Y[best], l = Math.sqrt(bd) || 1;
+        add(X[best] + dx / l, Y[best] + dy / l, best); break;
+      }
+      t = rng() * TAU; px += Math.cos(t); py += Math.sin(t);
+    }
+    if ((n & 15) === 0 && over()) yield n / N;
+  }
+  return {x: X.subarray(0, n), y: Y.subarray(0, n), par: PAR.subarray(0, n), ord: ORD.subarray(0, n)};
+}
+
+// Dielectric breakdown, using the charge-superposition shortcut from Kim et al. 2007,
+// "Fast simulation of Laplacian growth": potential at a candidate = sum over cluster cells of (1 - R1/r).
+function* genDBM(P, rng) {
+  const N = P.nc | 0, eta = P.eta, R1 = 0.5;
+  const NB = P.nb === '4' ? [[1,0],[-1,0],[0,1],[0,-1]] : [[1,0],[-1,0],[0,1],[0,-1],[1,1],[1,-1],[-1,1],[-1,-1]];
+  const key = (x, y) => (x + 32768) * 65536 + (y + 32768);
+  const X = new Float64Array(N), Y = new Float64Array(N), PAR = new Int32Array(N), ORD = new Int32Array(N);
+  let n = 0;
+  const occ = new Set();
+  const CAP = N * 8 + 16;
+  const cx = new Int32Array(CAP), cy = new Int32Array(CAP), cp = new Int32Array(CAP), phi = new Float64Array(CAP), w = new Float64Array(CAP);
+  const cidx = new Map(); let C = 0;
+  const potential = (x, y) => { let s = 0; for (let j = 0; j < n; j++) s += 1 - R1 / Math.hypot(x - X[j], y - Y[j]); return s; };
+  const addCell = (x, y, p) => { X[n] = x; Y[n] = y; PAR[n] = p; ORD[n] = n; occ.add(key(x, y)); return n++; };
+  const addCands = (x, y, p) => {
+    for (const [dx, dy] of NB) {
+      const nx = x + dx, ny = y + dy, k = key(nx, ny);
+      if (occ.has(k) || cidx.has(k)) continue;
+      cx[C] = nx; cy[C] = ny; cp[C] = p; phi[C] = potential(nx, ny); cidx.set(k, C); C++;
+    }
+  };
+  addCands(0, 0, addCell(0, 0, -1));
+  while (n < N && C > 0) {
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < C; i++) { if (phi[i] < lo) lo = phi[i]; if (phi[i] > hi) hi = phi[i]; }
+    const span = hi - lo; let tot = 0;
+    for (let i = 0; i < C; i++) { const v = span > 1e-12 ? (phi[i] - lo) / span : 1; w[i] = Math.pow(v, eta); tot += w[i]; }
+    let r = rng() * tot, k = 0;
+    for (; k < C - 1; k++) { r -= w[k]; if (r <= 0) break; }
+    const x = cx[k], y = cy[k], p = cp[k];
+    cidx.delete(key(x, y)); C--;
+    if (k !== C) { cx[k] = cx[C]; cy[k] = cy[C]; cp[k] = cp[C]; phi[k] = phi[C]; cidx.set(key(cx[k], cy[k]), k); }
+    const id = addCell(x, y, p);
+    for (let i = 0; i < C; i++) phi[i] += 1 - R1 / Math.hypot(cx[i] - x, cy[i] - y);
+    addCands(x, y, id);
+    if ((n & 7) === 0 && over()) yield n / N;
+  }
+  for (let i = 0; i < n; i++) { X[i] += (rng() - .5) * .3; Y[i] += (rng() - .5) * .3; }   // soften the lattice
+  return {x: X.subarray(0, n), y: Y.subarray(0, n), par: PAR.subarray(0, n), ord: ORD.subarray(0, n)};
+}
+
+// Works directly in world coordinates, because it has to read the field where it actually grows.
+function* genTend(P, rng, ctx) {
+  const step = ctx.size * 0.006, Rmax = ctx.size * 0.5, MAXN = P.maxn | 0, cell = step * 1.5;
+  const X = [], Y = [], PAR = [], ORD = [];
+  const grid = new Map(), key = (gx, gy) => (gx + 32768) * 65536 + (gy + 32768);
+  const add = (x, y, p, o) => {
+    X.push(x); Y.push(y); PAR.push(p); ORD.push(o);
+    const k = key(Math.floor(x / cell), Math.floor(y / cell));
+    let a = grid.get(k); if (!a) grid.set(k, a = []); a.push(X.length - 1);
+    return X.length - 1;
+  };
+  const blocked = (x, y, self, grace) => {
+    if (grace > 0) return false;   // just split: siblings start closer than the collision radius
+    const gx = Math.floor(x / cell), gy = Math.floor(y / cell), r2 = (0.8 * step) ** 2;
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+      const a = grid.get(key(gx + i, gy + j)); if (!a) continue;
+      for (const k of a) if (k !== self && (X[k] - x) ** 2 + (Y[k] - y) ** 2 < r2) return true;
+    }
+    return false;
+  };
+  const angDiff = (a, b) => { let d = (a - b) % TAU; if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU; return d; };
+  add(ctx.x0, ctx.y0, -1, 0);
+  const base = rng() * TAU;
+  let tips = [];
+  const sang = P.sang * Math.PI / 180;
+  // steps two sibling tips need before they are farther apart than the collision radius
+  const GRACE = Math.ceil(0.8 / (2 * Math.sin(Math.max(sang, .05) / 2))) + 1;
+  for (let i = 0; i < P.tips; i++) tips.push({i: 0, a: base + i * TAU / P.tips, g: Math.ceil(0.8 / (2 * Math.sin(Math.PI / Math.max(P.tips, 2)))) + 1});
+  for (let it = 1; tips.length && X.length < MAXN; it++) {
+    const next = [];
+    for (const tp of tips) {
+      const px = X[tp.i], py = Y[tp.i];
+      const [vx, vy] = flowAt(px, py, ctx.z, ctx.warp);
+      let a = tp.a;
+      if (vx * vx + vy * vy > 1e-12) {
+        let ta = Math.atan2(vy, vx), da = angDiff(ta, a);
+        if (Math.abs(da) > Math.PI / 2) da = angDiff(ta + Math.PI, a);   // follow the streamline in whichever direction is closer
+        a += P.steer * 0.35 * da;
+      }
+      a += (rng() - .5) * P.wander * 0.6;
+      const nx = px + Math.cos(a) * step, ny = py + Math.sin(a) * step;
+      if (Math.hypot(nx - ctx.x0, ny - ctx.y0) > Rmax || nx < -.02 || nx > ctx.A + .02 || ny < -.02 || ny > 1.02) continue;
+      if (blocked(nx, ny, tp.i, tp.g)) continue;
+      const id = add(nx, ny, tp.i, it);
+      tp.i = id; tp.a = a; tp.g--; next.push(tp);
+      if (rng() < P.split) { next.push({i: id, a: a + sang / 2, g: GRACE}); tp.a = a - sang / 2; tp.g = GRACE; }
+      if (X.length >= MAXN) break;
+    }
+    tips = next;
+    if (over()) yield X.length / MAXN;
+  }
+  return {x: X, y: Y, par: PAR, ord: ORD, world: true};
+}
+
+const GEN = {lsys: genLsys, sc: genSC, dla: genDLA, dbm: genDBM, tend: genTend};
+
+// ---------- node tree -> drawable segments ----------
+function finalize(G, gp, rng) {
+  const N = G.x.length; if (N < 2) return null;
+  const par = G.par, ord = G.ord, A = gp.A;
+  const x = Float64Array.from(G.x), y = Float64Array.from(G.y);
+  if (!G.world) {   // scale, rotate and place
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+    for (let i = 0; i < N; i++) { x0 = Math.min(x0, x[i]); x1 = Math.max(x1, x[i]); y0 = Math.min(y0, y[i]); y1 = Math.max(y1, y[i]); }
+    const bw = Math.max(x1 - x0, 1e-9), bh = Math.max(y1 - y0, 1e-9), ext = Math.max(bw, bh), mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+    const radial = Math.hypot(x[0] - mx, y[0] - my) < 0.25 * ext;   // root near the middle: grows outward, not upward
+    let sc, th, ox, oy, px, py;
+    if (!radial && gp.upright) {
+      sc = Math.min(gp.size / bh, 0.9 * A / bw); th = (rng() - .5) * .2; ox = x[0]; oy = y[0];
+      px = A / 2 + (rng() - .5) * Math.max(0, A - bw * sc) * .8; py = .015;
+    } else {
+      sc = gp.size / ext; th = rng() * TAU; ox = mx; oy = my;
+      px = A / 2 + (rng() - .5) * Math.max(0, A - gp.size) * .8; py = .5 + (rng() - .5) * Math.max(0, 1 - gp.size) * .8;
+    }
+    const c = Math.cos(th), s = Math.sin(th);
+    for (let i = 0; i < N; i++) { const dx = (x[i] - ox) * sc, dy = (y[i] - oy) * sc; x[i] = px + dx * c - dy * s; y[i] = py + dx * s + dy * c; }
+  }
+  // Leonardo / pipe model: a node's radius comes from how many tips it carries.
+  const kids = new Int32Array(N), leaves = new Float64Array(N);
+  for (let i = 0; i < N; i++) if (par[i] >= 0) kids[par[i]]++;
+  for (let i = N - 1; i >= 0; i--) { if (!kids[i]) leaves[i] += 1; if (par[i] >= 0) leaves[par[i]] += leaves[i]; }
+  // birth time of each node in [0,1]
+  const nb = new Float64Array(N), useDist = gp.order === 'dist' || !ord;
+  let delta = 0;
+  if (useDist) {
+    const dist = new Float64Array(N); let dmax = 1e-9;
+    for (let i = 0; i < N; i++) { const p = par[i]; if (p >= 0) dist[i] = dist[p] + Math.hypot(x[i] - x[p], y[i] - y[p]); dmax = Math.max(dmax, dist[i]); }
+    for (let i = 0; i < N; i++) nb[i] = dist[i] / dmax;
+  } else {
+    let lo = Infinity, hi = -Infinity;
+    for (let i = 0; i < N; i++) { lo = Math.min(lo, ord[i]); hi = Math.max(hi, ord[i]); }
+    const span = Math.max(hi - lo, 1e-9);
+    for (let i = 0; i < N; i++) nb[i] = (ord[i] - lo) / span;
+    delta = Math.max(2 / span, .002);
+  }
+  let M = 0; for (let i = 0; i < N; i++) if (par[i] >= 0) M++;
+  if (!M) return null;
+  const F = () => new Float32Array(M);
+  const T = {n: M, ax: F(), ay: F(), bx: F(), by: F(), r: F(), b0: F(), b1: F(), ms: F(), hue: F(),
+             W: gp.morder === 'all' ? 1 : .35, note: G.note || ''};
+  const rt = gp.thick * .0009, rc = gp.thick * .011, ex = 1 / gp.leo;
+  const nf = 3 / Math.max(gp.size, .1), nz = rng() * 100;
+  let k = 0;
+  for (let i = 0; i < N; i++) {
+    const p = par[i]; if (p < 0) continue;
+    T.ax[k] = x[p]; T.ay[k] = y[p]; T.bx[k] = x[i]; T.by[k] = y[i];
+    T.r[k] = rc * Math.tanh(rt * Math.pow(leaves[i], ex) / rc);   // soft cap on trunk radius
+    const b1 = nb[i], b0 = Math.min(b1, useDist ? nb[p] : Math.max(nb[p], b1 - delta));
+    T.b0[k] = b0; T.b1[k] = b1;
+    const bm = (b0 + b1) / 2;
+    T.hue[k] = ((gp.hue + gp.hspread * bm) % 1 + 1) % 1;
+    let mk = 0;
+    if (gp.morder === 'tips') mk = .85 * (1 - bm) + .15 * rng();
+    else if (gp.morder === 'roots') mk = .85 * bm + .15 * rng();
+    else if (gp.morder === 'patch') {
+      const v = vnoise((x[i] + x[p]) * .5 * nf, (y[i] + y[p]) * .5 * nf, nz);
+      mk = .85 * Math.min(1, Math.max(0, (v - .2) / .6)) + .15 * rng();
+    }
+    T.ms[k] = mk * (1 - T.W);   // when, within the melt, this segment starts melting
+    k++;
+  }
+  return T;
+}
+
+// ---------- tree scheduling ----------
+function startJob() {
+  const mode = S.mode === 'cycle' ? CYCLE[st.cycleIdx % CYCLE.length] : S.mode;
+  const rng = mulberry32((Math.random() * 4294967296) >>> 0);
+  const A = W / H;
+  const gp = {size: S.size, upright: S.upright, order: S.order, thick: S.thick, leo: S.leo, hspread: S.hspread,
+              morder: S.morder, A, hue: (st.hueN * .137 + rng() * .05) % 1};
+  let gen;
+  if (mode === 'tend') {
+    const x0 = A / 2 + (rng() - .5) * Math.max(0, A - S.size) * .8, y0 = .5 + (rng() - .5) * Math.max(0, 1 - S.size) * .8;
+    // read the field roughly as it will be when this tree melts
+    const z = st.z + .12 * S.spd * 1.5 * (S.grow + S.hold);
+    gen = genTend(MS.tend, rng, {x0, y0, size: S.size, z, warp: S.warp, A});
+  } else gen = GEN[mode](MS[mode], rng);
+  st.job = {mode, gen, rng, gp, progress: 0, done: false, tree: null, err: ''};
+}
+function stepJob(ms) {
+  const j = st.job; if (!j || j.done) return;
+  BUD.end = performance.now() + ms;
+  try {
+    while (!over()) {
+      const r = j.gen.next();
+      if (r.done) { j.done = true; j.tree = finalize(r.value, j.gp, j.rng); if (!j.tree) j.err = 'produced no segments'; break; }
+      j.progress = r.value || 0;
+    }
+  } catch (e) { j.done = true; j.err = e.message; }
+}
+function maybeSpawn() {
+  const j = st.job;
+  if (j && j.done && !j.tree && S.mode === 'cycle') { st.cycleIdx++; st.job = null; }
+  const last = st.trees[st.trees.length - 1];
+  const due = st.forceNew || !last || st.simT - last.t0 >= last.G + last.H;   // next tree starts as the last one melts
+  if (due && st.run && st.job && st.job.done && st.job.tree) {
+    const t = st.job.tree;
+    st.trees.push(Object.assign(t, {t0: st.simT, G: S.grow, H: S.hold, M: S.melt, mp: new Float32Array(t.n), mode: st.job.mode}));
+    st.job = null; st.forceNew = false; st.hueN++;
+    if (S.mode === 'cycle') st.cycleIdx++;
+  }
+  if (!st.job) startJob();
+}
+const invalidate = () => { st.job = null; };
+
+// ---------- WebGL ----------
+const cv = document.getElementById('cv');
+const gl = cv.getContext('webgl2', {antialias: false, depth: false, stencil: false, alpha: false, preserveDrawingBuffer: TEST});
+function fail(msg) {
+  document.body.innerHTML = '';
+  const p = document.createElement('p'); p.style.cssText = 'padding:20px;color:#ddd;font:15px system-ui'; p.textContent = msg;
+  document.body.appendChild(p); throw new Error(msg);
+}
+if (!gl) fail('This page needs WebGL2, which this browser does not provide.');
+if (!gl.getExtension('EXT_color_buffer_float')) fail('This page needs float render targets (EXT_color_buffer_float), which this browser does not provide.');
+// 32-bit ink if it can be filtered; 16-bit ink stops fading at long fade times.
+const F32 = !!gl.getExtension('OES_texture_float_linear');
+const DYE_IF = F32 ? gl.RGBA32F : gl.RGBA16F, DYE_T = F32 ? gl.FLOAT : gl.HALF_FLOAT;
+
+const NOISE = `
+uint ih(ivec3 i){ uvec3 u=uvec3(i+4096);
+  uint h=(u.x*0x8da6b343u)^(u.y*0xd8163841u)^(u.z*0xcb1ab31fu);
+  h^=h>>16u; h*=0x7feb352du; h^=h>>15u; h*=0x846ca68bu; h^=h>>16u; return h; }
+float hv(ivec3 i){ return float(ih(i)>>8u)*(1.0/16777216.0); }
+float vn(vec3 x){ vec3 fl=floor(x); ivec3 i=ivec3(fl); vec3 f=x-fl; f=f*f*(3.0-2.0*f);
+  float a=hv(i), b=hv(i+ivec3(1,0,0)), c=hv(i+ivec3(0,1,0)), d=hv(i+ivec3(1,1,0));
+  float e=hv(i+ivec3(0,0,1)), g=hv(i+ivec3(1,0,1)), h=hv(i+ivec3(0,1,1)), k=hv(i+ivec3(1,1,1));
+  return mix(mix(mix(a,b,f.x),mix(c,d,f.x),f.y), mix(mix(e,g,f.x),mix(h,k,f.x),f.y), f.z); }
+float fbm(vec3 p){ float v=0., a=.5; for(int o=0;o<5;o++){ v+=a*vn(p); p=p*2.02+vec3(1.7,9.2,3.1); a*=.5; } return v; }
+float warped(vec2 uv, float z, float w, out float ql){
+  vec2 q=vec2(fbm(vec3(uv,z)), fbm(vec3(uv+vec2(5.2,1.3),z)));
+  vec2 r=vec2(fbm(vec3(uv+w*q+vec2(1.7,9.2),z*1.3)), fbm(vec3(uv+w*q+vec2(8.3,2.8),z*1.3)));
+  ql=length(q); return fbm(vec3(uv+w*r,z*0.7)); }
+`;
+const VS_FULL = `#version 300 es
+void main(){ vec2 p=vec2(float((gl_VertexID&1)<<2)-1., float((gl_VertexID&2)<<1)-1.); gl_Position=vec4(p,0.,1.); }`;
+
+// Field: the reference's domain-warped fBm, plus its curl (the flow) by finite differences.
+const FS_FIELD = `#version 300 es
+precision highp float; precision highp int;
+${NOISE}
+uniform vec2 fres; uniform float z, warp;
+out vec4 o;
+void main(){
+  vec2 uv=gl_FragCoord.xy/fres.y*2.5; float h=2.5/fres.y, ql, t;
+  float f0=warped(uv,z,warp,ql);
+  float fx=warped(uv+vec2(h,0.),z,warp,t), fy=warped(uv+vec2(0.,h),z,warp,t);
+  o=vec4((fy-f0)/h, -(fx-f0)/h, f0, ql);
+}`;
+
+// Ink: rgba = (density, density*cos(hue), density*sin(hue), density*heat). Hue is stored as a vector
+// so that mixing two inks averages round the palette circle instead of through the middle.
+// Each frame: carry the ink back along the flow (semi-Lagrangian advection), fade it, add what melted.
+const FS_ADVECT = `#version 300 es
+precision highp float;
+uniform sampler2D dye, field, solid;
+uniform vec2 res; uniform float dt, flow, vr, fadeK, heatK;
+out vec4 o;
+void main(){
+  vec2 uv=gl_FragCoord.xy/res;
+  vec2 v=texture(field,uv).xy; v*=vr/(vr+length(v)); v*=flow;
+  vec4 d=texture(dye, uv - v*(res.y/2.5)*dt/res)*fadeK; d.a*=heatK;
+  vec4 s=texture(solid,uv);
+  float ang=6.2831853*s.g;
+  o=d+s.b*vec4(1.,cos(ang),sin(ang),1.);
+}`;
+
+// Branches: one instanced quad per segment, shaded as an antialiased capsule.
+// Written with MAX blending into the solid buffer: (coverage*solid, hue, coverage*melting-this-frame, coverage).
+const VS_SEG = `#version 300 es
+layout(location=0) in vec2 corner;
+layout(location=1) in vec4 seg;
+layout(location=2) in vec4 info;
+layout(location=3) in float hue;
+uniform float aspect, pxw;
+out vec2 wp; flat out vec4 vseg; flat out vec4 vinfo; flat out float vhue;
+void main(){
+  vec2 a=seg.xy, ab=seg.zw-a; float L=length(ab);
+  vec2 d=L>1e-7?ab/L:vec2(1.,0.), n=vec2(-d.y,d.x);
+  float r=max(max(info.x,info.y),.6*pxw)+1.5*pxw;
+  vec2 p=a-d*r+d*(L+2.*r)*corner.x+n*r*corner.y;
+  wp=p; vseg=seg; vinfo=info; vhue=hue;
+  gl_Position=vec4(p.x/aspect*2.-1., p.y*2.-1., 0., 1.);
+}`;
+const FS_SEG = `#version 300 es
+precision highp float;
+uniform float pxw;
+in vec2 wp; flat in vec4 vseg; flat in vec4 vinfo; flat in float vhue;
+out vec4 o;
+void main(){
+  vec2 a=vseg.xy, ab=vseg.zw-a; float L2=dot(ab,ab);
+  float t=L2>1e-14?clamp(dot(wp-a,ab)/L2,0.,1.):0.;
+  float r=mix(vinfo.x,vinfo.y,t), rr=max(r,.6*pxw);
+  float cov=clamp(.5-(length(wp-(a+ab*t))-rr)/pxw,0.,1.)*(r/rr);
+  if(cov<=0.) discard;
+  o=vec4(cov*vinfo.z, vhue, cov*vinfo.w, cov);
+}`;
+
+const FS_DISP = `#version 300 es
+precision highp float;
+uniform sampler2D dye, field, solid;
+uniform vec2 res; uniform float shift, fink, fbg, gain;
+uniform vec3 pa, pb, pc, pd;
+out vec4 o;
+vec3 pal(float t){ return clamp(pa+pb*cos(6.2831853*(pc*t+pd)),0.,1.); }
+void main(){
+  vec2 uv=gl_FragCoord.xy/res;
+  vec4 F=texture(field,uv); float f=F.z, kf=f*1.2+F.w*.6, shade=.55+.75*f, fs=mix(1.,shade,fink);
+  vec3 col=pal(kf+shift)*shade*fbg;
+  vec4 d=texture(dye,uv); float dens=max(d.r,0.);
+  if(dens>1e-6){
+    float hue=atan(d.b,d.g+1e-9)/6.2831853, heat=clamp(d.a/dens,0.,1.);
+    vec3 ink=mix(pal(hue+shift+fink*kf)*fs, vec3(1.), .3*heat);
+    col=mix(col,ink,1.-exp(-dens*gain));
+  }
+  vec4 s=texture(solid,uv);
+  vec3 sc=mix(pal(s.g+shift+fink*kf)*fs, vec3(1.), .3);
+  o=vec4(mix(col,sc,clamp(s.r,0.,1.)),1.);
+}`;
+
+function compile(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) fail('Shader error: ' + gl.getShaderInfoLog(s));
+  return s;
+}
+function program(vs, fs, samplers = []) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs)); gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) fail('Link error: ' + gl.getProgramInfoLog(p));
+  const U = {};
+  for (let i = 0, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i < n; i++) { const nm = gl.getActiveUniform(p, i).name; U[nm] = gl.getUniformLocation(p, nm); }
+  gl.useProgram(p); samplers.forEach((nm, i) => { if (U[nm]) gl.uniform1i(U[nm], i); });
+  return {p, U};
+}
+const PF = program(VS_FULL, FS_FIELD);
+const PA = program(VS_FULL, FS_ADVECT, ['dye', 'field', 'solid']);
+const PD = program(VS_FULL, FS_DISP, ['dye', 'field', 'solid']);
+const PS = program(VS_SEG, FS_SEG);
+
+const vaoFull = gl.createVertexArray();
+const vaoSeg = gl.createVertexArray(); gl.bindVertexArray(vaoSeg);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,-1, 1,-1, 0,1, 1,1]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+const instBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+const NF = 9, STRIDE = NF * 4;   // per segment: ax ay bx by | r0 r1 solid deposit | hue
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, STRIDE, 0); gl.vertexAttribDivisor(1, 1);
+gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, STRIDE, 16); gl.vertexAttribDivisor(2, 1);
+gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 1, gl.FLOAT, false, STRIDE, 32); gl.vertexAttribDivisor(3, 1);
+gl.bindVertexArray(null);
+let inst = new Float32Array(NF * 8192);
+
+let W = 0, H = 0, FW = 0, FH = 0, fieldTex, fieldFbo, solidTex, solidFbo, dyeTex = [], dyeFbo = [];
+function mkTex(w, h, ifmt, type, filter) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, ifmt, w, h, 0, gl.RGBA, type, null);
+  return t;
+}
+function mkFbo(t) {
+  const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) fail('Could not create a float render target.');
+  return f;
+}
+function clearDye() { for (const f of dyeFbo) { gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); } }
+function resize() {
+  const s = Math.min(devicePixelRatio || 1, 1.5) * SCALE;
+  const w = Math.max(1, Math.round(cv.clientWidth * s)), h = Math.max(1, Math.round(cv.clientHeight * s));
+  if (w === W && h === H) return;
+  W = w; H = h; cv.width = w; cv.height = h;
+  FW = Math.max(1, Math.round(w * FIELD_SCALE)); FH = Math.max(1, Math.round(h * FIELD_SCALE));
+  [fieldTex, solidTex, ...dyeTex].forEach(t => t && gl.deleteTexture(t));
+  [fieldFbo, solidFbo, ...dyeFbo].forEach(f => f && gl.deleteFramebuffer(f));
+  fieldTex = mkTex(FW, FH, gl.RGBA16F, gl.HALF_FLOAT, gl.LINEAR); fieldFbo = mkFbo(fieldTex);
+  solidTex = mkTex(W, H, gl.RGBA16F, gl.HALF_FLOAT, gl.NEAREST); solidFbo = mkFbo(solidTex);
+  dyeTex = [0, 1].map(() => mkTex(W, H, DYE_IF, DYE_T, gl.LINEAR)); dyeFbo = dyeTex.map(mkFbo);
+  clearDye(); st.fieldDirty = true;
+}
+function bindTex(unit, t) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t); }
+function fullscreen() { gl.bindVertexArray(vaoFull); gl.drawArrays(gl.TRIANGLES, 0, 3); }
+
+function fieldPass() {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fieldFbo); gl.viewport(0, 0, FW, FH);
+  gl.useProgram(PF.p); gl.uniform2f(PF.U.fres, FW, FH); gl.uniform1f(PF.U.z, st.z); gl.uniform1f(PF.U.warp, S.warp);
+  fullscreen();
+  st.lastZ = st.z; st.lastWarp = S.warp; st.fieldDirty = false;
+}
+function buildInstances() {
+  let n = 0;
+  for (const T of st.trees) {
+    const tt = st.simT - T.t0, g = Math.min(1, tt / T.G), u = Math.max(0, Math.min(1, (tt - T.G - T.H) / T.M));
+    const th = .45 + .55 * g;   // branches thicken as the tree grows
+    if (inst.length < (n + T.n) * NF) { const a = new Float32Array(Math.max((n + T.n) * NF, inst.length * 2)); a.set(inst.subarray(0, n * NF)); inst = a; }
+    for (let i = 0; i < T.n; i++) {
+      const b0 = T.b0[i], b1 = T.b1[i];
+      let s = b1 > b0 ? (g - b0) / (b1 - b0) : (g >= b1 ? 1 : 0);
+      if (s <= 0) continue; if (s > 1) s = 1;
+      let m = 0;
+      if (u > 0) { m = (u - T.ms[i]) / T.W; m = m < 0 ? 0 : m > 1 ? 1 : m; }
+      const dep = m - T.mp[i]; T.mp[i] = m;   // the fraction of this segment that melted since last frame
+      if (m >= 1 && dep <= 0) continue;
+      const ax = T.ax[i], ay = T.ay[i], r = T.r[i] * th, o = n * NF;
+      inst[o] = ax; inst[o + 1] = ay; inst[o + 2] = ax + (T.bx[i] - ax) * s; inst[o + 3] = ay + (T.by[i] - ay) * s;
+      inst[o + 4] = r; inst[o + 5] = r; inst[o + 6] = 1 - m; inst[o + 7] = dep * S.ink; inst[o + 8] = T.hue[i];
+      n++;
+    }
+  }
+  return n;
+}
+function solidPass(n) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, solidFbo); gl.viewport(0, 0, W, H);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  if (!n) return;
+  gl.useProgram(PS.p); gl.uniform1f(PS.U.aspect, W / H); gl.uniform1f(PS.U.pxw, 1 / H);
+  gl.bindVertexArray(vaoSeg); gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, inst.subarray(0, n * NF), gl.STREAM_DRAW);
+  gl.enable(gl.BLEND); gl.blendEquation(gl.MAX);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+  gl.disable(gl.BLEND);
+}
+function advectPass(dt) {
+  const dst = 1 - st.cur;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, dyeFbo[dst]); gl.viewport(0, 0, W, H);
+  gl.useProgram(PA.p); bindTex(0, dyeTex[st.cur]); bindTex(1, fieldTex); bindTex(2, solidTex);
+  gl.uniform2f(PA.U.res, W, H); gl.uniform1f(PA.U.dt, dt); gl.uniform1f(PA.U.flow, S.flow * FLOW_K); gl.uniform1f(PA.U.vr, VR);
+  gl.uniform1f(PA.U.fadeK, Math.exp(-dt / S.fade)); gl.uniform1f(PA.U.heatK, Math.exp(-dt / HEAT_T));
+  fullscreen();
+  st.cur = dst;
+}
+function displayPass() {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, W, H);
+  gl.useProgram(PD.p); bindTex(0, dyeTex[st.cur]); bindTex(1, fieldTex); bindTex(2, solidTex);
+  const p = PALETTES[+S.pal];
+  gl.uniform3fv(PD.U.pa, p[0]); gl.uniform3fv(PD.U.pb, p[1]); gl.uniform3fv(PD.U.pc, p[2]); gl.uniform3fv(PD.U.pd, p[3]);
+  gl.uniform2f(PD.U.res, W, H); gl.uniform1f(PD.U.shift, st.shift); gl.uniform1f(PD.U.fink, S.fink);
+  gl.uniform1f(PD.U.fbg, S.fbg); gl.uniform1f(PD.U.gain, GAIN);
+  fullscreen();
+}
+
+function tick(dt) {
+  if (st.run) { st.simT += dt; st.z += dt * .12 * S.spd; st.shift += dt * .04 * S.cyc; }
+  resize();
+  stepJob(st.trees.length ? 5 : 25);
+  maybeSpawn();
+  if (st.fieldDirty || Math.abs(st.z - st.lastZ) >= FIELD_DZ || S.warp !== st.lastWarp) fieldPass();
+  solidPass(buildInstances());
+  if (st.run) advectPass(dt);
+  displayPass();
+  st.trees = st.trees.filter(T => st.simT - T.t0 < T.G + T.H + T.M);
+}
+
+// ---------- controls ----------
+const ui = document.getElementById('ui'), panel = document.getElementById('panel'), statusEl = document.getElementById('status');
+const fmt = (it, v) => it.step >= 1 ? String(Math.round(v)) : it.step >= .1 ? v.toFixed(1) : it.step >= .01 ? v.toFixed(2) : v.toFixed(3);
+function control(it, obj, prefix, onChange) {
+  const lab = document.createElement('label'); lab.textContent = it.label; if (it.tip) lab.title = it.tip;
+  const nodes = [lab]; let el, out = null;
+  if (it.type === 'select') {
+    el = document.createElement('select');
+    for (const [v, t] of it.opts) { const o = document.createElement('option'); o.value = v; o.textContent = t; el.appendChild(o); }
+    el.value = obj[it.k];
+    el.addEventListener('change', () => { obj[it.k] = el.value; onChange(it); });
+  } else if (it.type === 'check') {
+    el = document.createElement('input'); el.type = 'checkbox'; el.checked = obj[it.k];
+    el.addEventListener('change', () => { obj[it.k] = el.checked; onChange(it); });
+  } else if (it.type === 'text' || it.type === 'area') {
+    el = document.createElement(it.type === 'area' ? 'textarea' : 'input');
+    if (it.type === 'text') el.type = 'text';
+    el.value = obj[it.k]; el.spellcheck = false;
+    let tm; el.addEventListener('input', () => { clearTimeout(tm); tm = setTimeout(() => { obj[it.k] = el.value; onChange(it); }, 400); });
+  } else {
+    el = document.createElement('input'); el.type = 'range'; el.min = it.min; el.max = it.max; el.step = it.step; el.value = obj[it.k];
+    out = document.createElement('span'); out.className = 'v'; out.textContent = fmt(it, obj[it.k]);
+    el.addEventListener('input', () => { obj[it.k] = parseFloat(el.value); out.textContent = fmt(it, obj[it.k]); onChange(it); });
+  }
+  el.id = prefix + it.k; lab.htmlFor = el.id; nodes.push(el);
+  if (out) nodes.push(out); else if (it.type === 'check') nodes.push(document.createElement('span'));
+  return nodes;
+}
+function grid(items, obj, prefix, onChange) {
+  const g = document.createElement('div'); g.className = 'g';
+  for (const it of items) control(it, obj, prefix, onChange).forEach(n => g.appendChild(n));
+  return g;
+}
+let rulesFor = 'lsys';
+function onGlobal(it) {
+  if (it.k === 'mode' && S.mode !== 'cycle') { rulesFor = S.mode; renderRules(); }
+  if (it.regen) invalidate();
+}
+function checkRules() { try { parseRules(MS.lsys.rules); st.ruleErr = ''; } catch (e) { st.ruleErr = 'L-system ' + e.message; } }
+function renderRules() {
+  const box = document.getElementById('rules'); box.innerHTML = '';
+  const pick = {rf: rulesFor};
+  box.appendChild(grid([{k: 'rf', label: 'Edit rules for', type: 'select', opts: METHODS}], pick, 'r_', () => { rulesFor = pick.rf; renderRules(); }));
+  const ds = document.createElement('div'); ds.className = 'desc'; ds.textContent = MODES[rulesFor].desc; box.appendChild(ds);
+  const items = MODES[rulesFor].params.map(it => it.k === 'preset'
+    ? {...it, opts: [['', 'choose…'], ...LPRESETS.map((p, i) => [String(i), p[0]])]} : it);
+  const obj = rulesFor === 'lsys' ? Object.assign({preset: ''}, MS.lsys) : MS[rulesFor];
+  box.appendChild(grid(items, obj, rulesFor + '_', it => {
+    if (it.k === 'preset') {
+      const p = LPRESETS[+obj.preset]; if (!obj.preset || !p) return;
+      Object.assign(MS.lsys, {axiom: p[1], rules: p[2], angle: p[3], iter: p[4]});
+      renderRules(); checkRules(); invalidate(); return;
+    }
+    if (obj !== MS[rulesFor]) MS[rulesFor][it.k] = obj[it.k];
+    if (rulesFor === 'lsys') checkRules();
+    invalidate();
+  }));
+}
+function buildPanel() {
+  for (const sec of GLOBAL) {
+    const d = document.createElement('details'); d.open = sec.open !== false;
+    const sm = document.createElement('summary'); sm.textContent = sec.sec; d.appendChild(sm);
+    if (sec.rules) { const box = document.createElement('div'); box.id = 'rules'; d.appendChild(box); }
+    else d.appendChild(grid(sec.items, S, 'g_', onGlobal));
+    panel.appendChild(d);
+  }
+  renderRules();
+}
+const nameOf = m => (METHODS.find(x => x[0] === m) || [m, m])[1];
+function updateStatus() {
+  const j = st.job, last = st.trees[st.trees.length - 1];
+  const s = []; let warn = false;
+  if (last) s.push(`Now: ${nameOf(last.mode)}, ${last.n} segments${last.note ? ` (${last.note})` : ''}.`);
+  if (j) {
+    if (!j.done) s.push(`Next: ${nameOf(j.mode)}, building ${Math.round(j.progress * 100)}%.`);
+    else if (j.tree) s.push(`Next: ${nameOf(j.mode)}, ready.`);
+    else { s.push(`${nameOf(j.mode)} ${j.err}.`); warn = true; }
+  }
+  if (st.ruleErr) { s.push(st.ruleErr + '.'); warn = true; }
+  statusEl.textContent = s.join(' '); statusEl.className = warn ? 'warn' : '';
+}
+
+const pp = document.getElementById('pp');
+const togglePause = () => { st.run = !st.run; pp.textContent = st.run ? 'Pause' : 'Play'; };
+pp.addEventListener('click', () => { togglePause(); pp.blur(); });
+document.getElementById('nt').addEventListener('click', e => { st.forceNew = true; e.target.blur(); });
+document.getElementById('ci').addEventListener('click', e => { clearDye(); e.target.blur(); });
+addEventListener('keydown', e => {
+  const t = e.target;
+  if (t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || (t.tagName === 'INPUT' && t.type === 'text')) return;
+  if (e.code === 'Space') { e.preventDefault(); togglePause(); }
+  else if (e.key === 'h') ui.classList.toggle('hidden');
+  else if (e.key === 'f') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  else if (e.key === 'n') st.forceNew = true;
+  else if (e.key === 'c') clearDye();
+});
+
+buildPanel();
+resize();
+setInterval(updateStatus, 300);
+if (TEST) {
+  // ?test: no animation loop; the test harness steps frames itself.
+  window.__app = {S, MS, st, tick, gl, finalize, GEN, warped, BUD, mulberry32, flowAt, clearDye,
+    get size() { return [W, H, FW, FH]; }, fieldTex, readField() {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fieldFbo); const a = new Float32Array(FW * FH * 4);
+      gl.readPixels(0, 0, FW, FH, gl.RGBA, gl.FLOAT, a); return {a, FW, FH}; }};
+} else {
+  let last = performance.now();
+  requestAnimationFrame(function loop(now) { tick(Math.min((now - last) / 1000, .1)); last = now; requestAnimationFrame(loop); });
+}
+</script>
+</body>
+</html>
